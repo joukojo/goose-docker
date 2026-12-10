@@ -1,4 +1,4 @@
-FROM golang:1.27.4-trixie AS build
+FROM golang:1.27.5-trixie AS build
 
 ENV CGO_ENABLED=0 GOBIN=/out
 RUN go install github.com/pressly/goose/v3/cmd/goose@v3.28.0
