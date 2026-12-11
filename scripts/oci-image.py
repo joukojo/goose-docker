@@ -46,8 +46,14 @@ def inspect_archive(path, platform, image_id, layout_directory=None):
         config = json.loads(blob(manifest["config"]))
         if config["os"] + "/" + config["architecture"] != platform:
             raise ValueError("OCI archive platform does not match the scan platform.")
-        if manifest["config"]["digest"] != image_id:
-            raise ValueError("OCI archive differs from the runtime-tested image.")
+        # Docker stores can identify images by config digest or manifest digest.
+        # Both descriptors have been checked against the archive's actual bytes.
+        config_digest = manifest["config"]["digest"]
+        if image_id not in (config_digest, descriptor["digest"]):
+            raise ValueError(
+                "OCI archive differs from the runtime-tested image: "
+                f"Docker ID {image_id}, config {config_digest}, manifest {descriptor['digest']}."
+            )
         for layer in manifest["layers"]:
             blob(layer)
         if layout:

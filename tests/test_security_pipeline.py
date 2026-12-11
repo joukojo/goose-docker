@@ -157,6 +157,21 @@ class PipelineTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(events, [])
 
+    def test_publish_accepts_manifest_based_docker_ids(self):
+        identities = []
+        for arch in ("amd64", "arm64"):
+            directory = self.reports / arch
+            path = directory / "oci-image.json"
+            identity = json.loads(path.read_text())
+            identity["image_id"] = identity["digest"]
+            path.write_text(json.dumps(identity, indent=2) + "\n")
+            (directory / "image-id.txt").write_text(identity["image_id"] + "\n")
+            identities.append(identity)
+        (self.reports / "image-digests.json").write_text(json.dumps(identities))
+        result, events = self.run_script("publish-images.sh", "fixture/goose", str(self.metadata))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len([event for event in events if event[0] == "skopeo"]), 2)
+
     def test_failed_gate_never_writes_to_registry(self):
         (self.reports / "policy-exit-code.txt").write_text("1\n")
         result, events = self.run_script("publish-images.sh", "fixture/goose", str(self.metadata))
