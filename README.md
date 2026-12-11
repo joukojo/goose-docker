@@ -95,7 +95,8 @@ remediation work for affected components, and reassess when fixes become availab
 A passing scan is evidence against the current database, not a guarantee of safety.
 
 The scan job exports a single-platform OCI archive for each architecture,
-verifies that its config matches the runtime-tested image, and scans that archive.
+verifies that its config or manifest digest matches the runtime-tested Docker image ID,
+and scans that archive. Docker image stores can report either identity.
 Trivy reads a layout directory materialized from verified archive blobs; the
 original archive is retained for publishing.
 After **both** platforms pass, the publish job rechecks archive integrity and

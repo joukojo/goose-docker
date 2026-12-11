@@ -36,10 +36,19 @@ def config_data():
 def image_id():
     return 'sha256:' + hashlib.sha256(config_data()).hexdigest()
 
+def manifest_data():
+    descriptor = {'digest': image_id(), 'size': len(config_data())}
+    return json.dumps({'config': descriptor, 'layers': []}).encode()
+
 if name == 'docker':
     if args[:2] == ['image', 'inspect']:
         if '--format' in args:
-            print(image_id())
+            if mode == 'manifest-id':
+                print('sha256:' + hashlib.sha256(manifest_data()).hexdigest())
+            elif mode == 'unrelated-id':
+                print('sha256:' + '0' * 64)
+            else:
+                print(image_id())
         else:
             print(json.dumps([{'Os': 'linux', 'Architecture': state.read_text()}]))
     elif args[:2] == ['buildx', 'build']:
@@ -48,8 +57,7 @@ if name == 'docker':
         for value in args:
             if value.startswith('type=oci,dest='):
                 config = config_data()
-                descriptor = {'digest': image_id(), 'size': len(config)}
-                manifest = json.dumps({'config': descriptor, 'layers': []}).encode()
+                manifest = manifest_data()
                 digest = hashlib.sha256(manifest).hexdigest()
                 index = json.dumps({'manifests': [
                     {'digest': 'sha256:' + digest, 'size': len(manifest)}
@@ -131,6 +139,8 @@ class ScanImageTests(unittest.TestCase):
         goose = re.search(r"cmd/goose@(v[0-9.]+)", dockerfile).group(1)
         cases = {
             "success": 0,
+            "manifest-id": 0,
+            "unrelated-id": 1,
             "vulnerable": 1,
             "regression": 1,
             "database-failure": 5,
@@ -165,7 +175,7 @@ class ScanImageTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
                     summary = (report / "summary.txt").read_text()
-                    if mode in ("success", "vulnerable", "regression"):
+                    if mode in ("success", "manifest-id", "vulnerable", "regression"):
                         self.assertTrue((report / "arm64/scan.json").exists())
                         self.assertTrue((report / "arm64/sbom.cyclonedx.json").exists())
                         self.assertTrue((report / "arm64/sbom.spdx-json.json").exists())
