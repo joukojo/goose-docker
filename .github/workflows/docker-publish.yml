@@ -1,6 +1,10 @@
-name: Build and Push Docker Image
+name: Build, Scan, and Publish Docker Image
 
 on:
+  pull_request:
+    branches:
+      - develop
+      - "release/**"
   push:
     branches:
       - develop
@@ -16,16 +20,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   IMAGE_NAME: joukojo/goose
 
 jobs:
-  build-and-push:
+  scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      metadata: ${{ steps.meta.outputs.json }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -33,11 +50,27 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+      - name: Set up Go for binary inspection
+        uses: actions/setup-go@v6
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          go-version: "1.27.5"
+          cache: false
+
+      - name: Install pinned Trivy
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            --output "$RUNNER_TEMP/trivy.tar.gz"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/trivy-bin" trivy
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+
+      - name: Test validation and publishing failure paths
+        run: python3 -m unittest discover -s tests -v
 
       - name: Generate image metadata
         id: meta
@@ -56,12 +89,101 @@ jobs:
             type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
             type=sha
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
+      - name: Build, scan, and generate SBOMs for both architectures
+        env:
+          BUILD_LABELS: ${{ steps.meta.outputs.labels }}
+        run: ./scripts/scan-image.sh --oci "$RUNNER_TEMP/reports"
+
+      - name: Add security summary
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/reports/summary.txt" ]]; then
+            cat "$RUNNER_TEMP/reports/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Retain scan reports and SBOMs, including on failure
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          name: security-reports
+          path: |
+            ${{ runner.temp }}/reports/**
+            !${{ runner.temp }}/reports/trivy-cache/**
+            !${{ runner.temp }}/reports/*/goose
+            !${{ runner.temp }}/reports/*/image.oci.tar
+            !${{ runner.temp }}/reports/*/oci-layout/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Retain gated OCI images for publishing
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gated-oci-images
+          path: ${{ runner.temp }}/reports/*/image.oci.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: scan
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Install OCI image copier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - uses: actions/download-artifact@v4
+        with:
+          name: security-reports
+          path: reports
+      - uses: actions/download-artifact@v4
+        with:
+          name: gated-oci-images
+          path: reports
+      - name: Log in to Docker Hub after the gate passes
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish scanned digests and existing tag scheme
+        env:
+          METADATA_JSON: ${{ needs.scan.outputs.metadata }}
+        run: |
+          printf '%s\n' "$METADATA_JSON" > "$RUNNER_TEMP/metadata.json"
+          ./scripts/publish-images.sh reports "$IMAGE_NAME" "$RUNNER_TEMP/metadata.json"
+
+      - name: Retain publication checks, including on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: publication-checks
+          path: |
+            reports/*/publication-policy.json
+            reports/*/published-digest.txt
+            reports/published-index.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  release-sboms:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: security-reports
+          path: reports
+      - name: Attach SBOMs to the release, creating a draft if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/attach-release-sboms.sh reports "$RELEASE_TAG"
