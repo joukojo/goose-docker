@@ -30,6 +30,136 @@ Docker Hub page: [hub.docker.com/r/joukojo/goose](https://hub.docker.com/r/jouko
 docker build -t goose-image .
 ```
 
+## Local security validation
+
+Install Docker with Buildx, Trivy, jq, Go, and Python 3. Docker must be able to run both
+`linux/amd64` and `linux/arm64` containers (Docker Desktop normally provides this;
+Linux hosts may need QEMU/binfmt configured).
+
+```bash
+./scripts/scan-image.sh
+# Or choose a report directory that does not yet exist:
+./scripts/scan-image.sh /tmp/goose-security-review
+# Match CI: export and scan OCI archives using a docker-container Buildx builder.
+docker buildx create --name my-container-builder --driver docker-container
+BUILDX_BUILDER=my-container-builder ./scripts/scan-image.sh --oci /tmp/goose-ci-review
+```
+
+The script builds each architecture with `--pull --no-cache`, loads it locally,
+and scans its immutable image ID (or the exported archive with `--oci`).
+It downloads a fresh Trivy database into a
+new cache and uses that same snapshot for both scans. Nothing is published.
+It also checks the platform, embedded Go compiler version, pinned Goose version,
+and execution as a non-root user. Expected versions come from the Dockerfile.
+
+The printed report directory contains the source commit and worktree changes,
+Dockerfile, scanner version, database timestamps, and a summary. Each architecture
+has build and scan logs, image inspection and Buildx metadata, binary build
+information, full JSON and readable scan reports, CycloneDX and SPDX JSON SBOMs,
+all findings, exception decisions in `policy.json`, and a separate
+list of fixable HIGH/CRITICAL findings. `issue-7-findings.json` checks the two
+example standard-library CVEs named in issue #7; review all remaining findings
+in `findings.json` rather than treating those two checks as exhaustive.
+
+Exit zero means both platforms passed validation with no fixable HIGH/CRITICAL
+findings or matching issue #7 regressions. Any build, database, scan, or validation
+error also returns nonzero. Reports already produced survive failures; check
+`summary.txt` for incomplete runs. No exceptions are enabled by default. Findings without fixes and
+unknown severities remain visible for manual triage.
+
+Reports include extracted binaries and the database cache and may be large.
+Locally tagged candidate images also remain available for inspection. CI uses
+the same script with `--oci` to enforce the publishing gate.
+Refreshing the build cache does not itself implement an OS package upgrade policy.
+
+Run the controlled validation and failure-path tests with Python 3 and jq:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## CI security gate and SBOMs
+
+Pull requests into `develop` or `release/**` build and scan both architectures
+without publishing credentials. All existing publishing paths (`develop`, release
+branches, version tags, and manual runs) must pass the same gate. Trivy is pinned
+to version 0.77.0 and its Linux binary's SHA-256 is checked during installation;
+its vulnerability database is downloaded fresh for each run. Update the version
+and checksum together when updating the scanner.
+
+The gate blocks fixable HIGH and CRITICAL findings. Scanner/database failures,
+expired database metadata, incomplete platform scans, missing SBOMs, or failed
+runtime/compiler checks also block publishing. Findings with no available fix
+and UNKNOWN severity remain visible: review them before each release, record
+remediation work for affected components, and reassess when fixes become available.
+A passing scan is evidence against the current database, not a guarantee of safety.
+
+The scan job exports a single-platform OCI archive for each architecture,
+verifies that its config matches the runtime-tested image, and scans that archive.
+Trivy reads a layout directory materialized from verified archive blobs; the
+original archive is retained for publishing.
+After **both** platforms pass, the publish job rechecks archive integrity and
+copies the manifests with `skopeo --preserve-digests`. It then creates the existing
+multi-platform tags from those exact digests and verifies the registry's manifest
+contents. It never rebuilds between scanning and publication. Temporary
+`ci-<run-id>-<attempt>-<architecture>` Docker Hub tags are created only after the
+gate passes and remain available for digest inspection.
+Database freshness, exception expiry, and SBOM presence are rechecked immediately
+before publication, including when a publishing job is retried.
+
+The Actions run retains `security-reports` for 30 days, including failure logs,
+full findings, exception decisions, SBOMs, and scan/database versions. Successful
+publishing runs also retain `gated-oci-images` for one day for the publishing job.
+Large database caches and extracted binaries are excluded from uploaded reports.
+The Actions job summary shows the gate result for each architecture.
+Publication-time policy decisions and registry digest checks are retained in a
+separate `publication-checks` artifact for 30 days, including on failure.
+
+### Temporary exceptions
+
+Prefer fixing the affected dependency or runtime package. An exceptional temporary
+acceptance must be reviewed as a change to `security/vulnerability-exceptions.json`.
+Every entry must match one vulnerability, component type, package, installed
+version, and platform, and name an owner, rationale, and expiry:
+
+```json
+[
+  {
+    "id": "CVE-YYYY-NNNN",
+    "type": "gobinary",
+    "package": "example.org/module",
+    "installed": "v1.2.3",
+    "platform": "linux/amd64",
+    "owner": "maintainer",
+    "rationale": "Temporary compatibility issue; tracked in issue #123",
+    "expires": "2027-01-15"
+  }
+]
+```
+
+The expiry date is exclusive, evaluated in UTC. An expired exception stops
+suppressing its matching finding; malformed exceptions fail validation. Use the
+exact `type`, `package`, and `installed` values from `findings.json`. Exceptions
+never remove findings from reports or SBOMs, and never bypass build, scan,
+platform, compiler, or runtime validation. The issue #7 regression checks also
+remain mandatory. Both active and expired exception decisions remain in the reports.
+
+### Release assets
+
+After a `vX.Y.Z` tag passes the gate and its images are published, CI uploads:
+
+- `goose-linux-amd64.cdx.json` and `goose-linux-arm64.cdx.json` (CycloneDX).
+- `goose-linux-amd64.spdx.json` and `goose-linux-arm64.spdx.json` (SPDX).
+- `image-digests.json`, mapping each architecture to its published manifest and image ID.
+- `SHA256SUMS`, covering the SBOMs and digest manifest.
+
+If the GitHub Release already exists, CI attaches these assets and preserves its
+notes. Otherwise, CI creates a **draft** release with generated notes and an SBOM
+asset notice. Review and publish that draft when ready; the SBOMs are already
+attached under Assets. Retrying the tag workflow replaces assets of the same name.
+Manual Docker tag overrides do not create GitHub Releases. Only the release-asset
+job receives `contents: write`; scan and publishing jobs have read-only repository access.
+
 ## Releases and Image Tags
 
 This repository follows Git Flow. Start normal changes from `develop` on a
