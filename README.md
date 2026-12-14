@@ -9,10 +9,40 @@ It installs the `goose` CLI in a tiny Debian runtime image and runs it as a non-
 
 ## What’s Inside
 
-- `goose` CLI version `v3.28.0`
+- `goose` CLI version `v3.30.2`
 - Default database driver: `postgres`
 - Migrations directory inside the container: `/migrations`
 - Runs as user: `goose` (non-root)
+
+## Compatibility: v3.28.0 to v3.30.2
+
+Review of the [upstream changes](https://github.com/pressly/goose/compare/v3.28.0...v3.30.2)
+found no required changes to this image's documented PostgreSQL commands,
+`GOOSE_*` variables, or `/migrations` mount. Upstream's `go.mod` still requires
+Go 1.26.0; this image's Go 1.27.5 builder satisfies that declared requirement.
+Builds and runtime validation are still required to confirm compatibility.
+
+- [v3.30.1](https://github.com/pressly/goose/releases/tag/v3.30.1) expands
+  `-- +goose ENVSUB ON` support, including `${VAR:?message}`, `${VAR:+word}`,
+  and `${#VAR}`, and preserves `$1` literally instead of rejecting it.
+  Review migrations that enable substitution, especially literal dollar signs
+  and expressions that now expand or raise an error. Substitution remains opt-in.
+- [v3.30.0](https://github.com/pressly/goose/releases/tag/v3.30.0) fixes numeric
+  ordering of SQL-only Provider sources with unpadded versions, including `Up`
+  when versioning is disabled. This is a library fix, not a change to the
+  documented CLI workflow. SQL parser optimizations retain the 4 MiB line limit.
+- v3.30.1 fixes retry exhaustion when reusing a long-lived locker; upstream
+  states that programs migrating once at startup were unaffected.
+  [v3.30.2](https://github.com/pressly/goose/releases/tag/v3.30.2) replaces
+  `go-retry` with an internal retry implementation.
+- Dependency updates include PostgreSQL's `pgx/v5` from v5.10.0 to v5.12.0,
+  `golang.org/x/net` from v0.58.0 to v0.62.0, and `golang.org/x/crypto` from
+  v0.55.0 to v0.58.0. Confirm PostgreSQL behavior with an `up/status/down`
+  smoke test and assess remaining vulnerabilities with fresh scans of both
+  architectures; dependency upgrades alone do not establish that findings are fixed.
+- [v3.29.0](https://github.com/pressly/goose/releases/tag/v3.29.0) adds optional
+  YDB environment credentials. Upstream also introduced its own container image
+  in v3.30.0; this repository continues to build its Debian-based image.
 
 ## Prebuilt Image
 
@@ -70,7 +100,11 @@ unknown severities remain visible for manual triage.
 Reports include extracted binaries and the database cache and may be large.
 Locally tagged candidate images also remain available for inspection. CI uses
 the same script with `--oci` to enforce the publishing gate.
-Refreshing the build cache does not itself implement an OS package upgrade policy.
+The runtime build runs `apt-get dist-upgrade -y` after refreshing APT metadata
+to apply available package updates from the configured Debian repositories.
+It then installs the runtime dependencies and removes package caches and lists
+in the same layer. Rebuild the image to receive new updates; Go dependencies
+compiled into Goose require a separate dependency update and rebuild.
 
 Run the controlled validation and failure-path tests with Python 3 and jq:
 
