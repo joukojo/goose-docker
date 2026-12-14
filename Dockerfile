@@ -1,7 +1,7 @@
 FROM golang:1.27.5-trixie AS build
 
 ENV CGO_ENABLED=0 GOBIN=/out
-RUN go install github.com/pressly/goose/v3/cmd/goose@v3.28.0
+RUN go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
 
 
 
@@ -9,7 +9,9 @@ RUN go install github.com/pressly/goose/v3/cmd/goose@v3.28.0
 FROM debian:trixie-slim
 
 RUN apt-get update \
+  && apt-get dist-upgrade -y \
   && apt-get install -y --no-install-recommends adduser ca-certificates \
+  && apt-get clean \
   && rm -rf /var/lib/apt/lists/*
 
 RUN adduser --disabled-password --gecos "" goose \
